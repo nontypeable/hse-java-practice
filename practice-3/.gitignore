@@ -1,0 +1,5 @@
+target/
+downloads/
+*.part
+.idea/
+*.iml
