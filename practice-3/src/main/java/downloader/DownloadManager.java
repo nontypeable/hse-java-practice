@@ -9,17 +9,18 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Управляет загрузкой задач в пуле потоков.
+ * Управляет загрузкой задач: пул рабочих потоков, повторные попытки и отмена.
  */
 public final class DownloadManager {
 
-    private final Options options;
     private final Transfer transfer;
     private final RetryPolicy retryPolicy;
     private final List<TaskState> states;
@@ -27,6 +28,7 @@ public final class DownloadManager {
     private final CountDownLatch completionLatch;
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final ExecutorService executor;
+    private final ScheduledExecutorService scheduler;
 
     /**
      * Создаёт менеджер для списка задач.
@@ -37,13 +39,13 @@ public final class DownloadManager {
      * @param retryPolicy политика повторных попыток
      */
     public DownloadManager(List<TaskSpec> tasks, Options options, Transfer transfer, RetryPolicy retryPolicy) {
-        this.options = options;
         this.transfer = transfer;
         this.retryPolicy = retryPolicy;
         this.states = new ArrayList<>();
         this.statesById = new LinkedHashMap<>();
         this.completionLatch = new CountDownLatch(tasks.size());
         this.executor = Executors.newFixedThreadPool(options.maxConcurrent(), daemonFactory("download-worker-"));
+        this.scheduler = Executors.newSingleThreadScheduledExecutor(daemonFactory("download-retry-"));
 
         int maxAttempts = options.retries() + 1;
         for (TaskSpec task : tasks) {
@@ -64,15 +66,7 @@ public final class DownloadManager {
             return;
         }
         for (TaskState state : states) {
-            if (state.isTerminal()) {
-                continue;
-            }
-            try {
-                Future<?> future = executor.submit(() -> runTask(state));
-                state.setFuture(future);
-            } catch (RejectedExecutionException ignored) {
-                // Пул уже остановлен
-            }
+            submitTask(state);
         }
     }
 
@@ -94,6 +88,7 @@ public final class DownloadManager {
             state.markCancelled();
             state.token().cancel();
             state.cancelFuture();
+            state.cancelRetry();
         }
         return true;
     }
@@ -147,6 +142,18 @@ public final class DownloadManager {
         stopPools();
     }
 
+    private void submitTask(TaskState state) {
+        if (state.isTerminal()) {
+            return;
+        }
+        try {
+            Future<?> future = executor.submit(() -> runTask(state));
+            state.setFuture(future);
+        } catch (RejectedExecutionException ignored) {
+            // Пул уже остановлен
+        }
+    }
+
     private void runTask(TaskState state) {
         if (!state.markRunning()) {
             return;
@@ -170,15 +177,38 @@ public final class DownloadManager {
     private void handleResult(TaskState state, TransferResult result) {
         switch (result.outcome()) {
             case SUCCESS -> state.markSuccess(result.httpStatus());
+            case TRANSIENT_ERROR -> handleTransientError(state, result);
+            case PERMANENT_ERROR -> state.markFailed(result.httpStatus(), result.error());
             case CANCELLED -> state.markCancelled();
-            default -> state.markFailed(result.httpStatus(), result.error());
+        }
+    }
+
+    private void handleTransientError(TaskState state, TransferResult result) {
+        if (!retryPolicy.isRetryable(result) || !state.canRetry()) {
+            state.markFailed(result.httpStatus(), result.error());
+            return;
+        }
+        if (!state.markRetrying(result.httpStatus(), result.error())) {
+            return;
+        }
+        long delay = Math.max(0, retryPolicy.delayMillis(state.attempt(), result.retryAfterSeconds()));
+        try {
+            ScheduledFuture<?> retry = scheduler.schedule(
+                    () -> submitTask(state), delay, TimeUnit.MILLISECONDS);
+            if (!state.setRetryFuture(retry)) {
+                retry.cancel(false);
+            }
+        } catch (RejectedExecutionException ignored) {
+            // Пул уже остановлен
         }
     }
 
     private void stopPools() {
         executor.shutdownNow();
+        scheduler.shutdownNow();
         try {
             executor.awaitTermination(5, TimeUnit.SECONDS);
+            scheduler.awaitTermination(5, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

@@ -2,6 +2,7 @@ package downloader;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
 
 /**
  * Внутреннее изменяемое состояние задачи. Все методы синхронизированы,
@@ -23,6 +24,7 @@ final class TaskState {
     private long startedAt;
     private long finishedAt;
     private Future<?> future;
+    private ScheduledFuture<?> retryFuture;
 
     TaskState(TaskSpec spec, int maxAttempts, CountDownLatch completionLatch) {
         this.spec = spec;
@@ -44,6 +46,10 @@ final class TaskState {
 
     synchronized boolean isTerminal() {
         return status.isTerminal();
+    }
+
+    synchronized int attempt() {
+        return attempt;
     }
 
     synchronized void setFuture(Future<?> future) {
@@ -68,6 +74,28 @@ final class TaskState {
         }
         downloadedBytes = downloaded;
         totalBytes = total < 0 ? -1 : total;
+    }
+
+    synchronized boolean canRetry() {
+        return !status.isTerminal() && attempt < maxAttempts;
+    }
+
+    synchronized boolean markRetrying(Integer httpStatus, String error) {
+        if (status.isTerminal()) {
+            return false;
+        }
+        status = TaskStatus.RETRYING;
+        this.httpStatus = httpStatus;
+        this.error = error;
+        return true;
+    }
+
+    synchronized boolean setRetryFuture(ScheduledFuture<?> retryFuture) {
+        if (status.isTerminal()) {
+            return false;
+        }
+        this.retryFuture = retryFuture;
+        return true;
     }
 
     synchronized void markSuccess(Integer httpStatus) {
@@ -101,6 +129,13 @@ final class TaskState {
     synchronized void cancelFuture() {
         if (future != null) {
             future.cancel(true);
+        }
+    }
+
+    synchronized void cancelRetry() {
+        if (retryFuture != null) {
+            retryFuture.cancel(false);
+            retryFuture = null;
         }
     }
 
