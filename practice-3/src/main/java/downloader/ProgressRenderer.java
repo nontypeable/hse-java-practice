@@ -52,17 +52,31 @@ public final class ProgressRenderer {
     }
 
     /**
-     * Показывает текущее состояние задач.
+     * Показывает текущее состояние задач. В plain-режиме вывод троттлится до раза в секунду.
      *
      * @param snapshots снимки задач в порядке вывода
      */
     public void render(List<TaskSnapshot> snapshots) {
+        renderInternal(snapshots, false);
+    }
+
+    /**
+     * Показывает состояние задач немедленно, обходя троттлинг plain-режима.
+     * Следующий плановый вызов не станет дублировать кадр сразу после этого.
+     *
+     * @param snapshots снимки задач в порядке вывода
+     */
+    public void renderNow(List<TaskSnapshot> snapshots) {
+        renderInternal(snapshots, true);
+    }
+
+    private void renderInternal(List<TaskSnapshot> snapshots, boolean force) {
         long now = clockNanos.getAsLong();
         if (tty) {
             renderTty(snapshots, now);
             return;
         }
-        if (plainRendered && now - lastPlainNanos < PLAIN_INTERVAL_NANOS) {
+        if (!force && plainRendered && now - lastPlainNanos < PLAIN_INTERVAL_NANOS) {
             return;
         }
         plainRendered = true;

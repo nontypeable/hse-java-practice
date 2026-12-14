@@ -85,6 +85,57 @@ class ProgressRendererTest {
     }
 
     /**
+     * Проверка: renderNow печатает состояние сразу, обходя троттлинг plain-режима.
+     */
+    @DisplayName("renderNow печатает статус немедленно в plain-режиме")
+    @Test
+    void renderNowBypassesPlainThrottling() {
+        ProgressRenderer renderer = plainRenderer();
+        TaskSnapshot snapshot = snapshot(1, "file.zip", TaskStatus.RUNNING, 100, 1000, 1, 4, null);
+
+        renderer.render(List.of(snapshot));
+        assertFalse(output().isEmpty());
+        buffer.reset();
+
+        clock.set(100_000_000L);
+        renderer.render(List.of(snapshot));
+        assertEquals("", output());
+
+        clock.set(200_000_000L);
+        renderer.renderNow(List.of(snapshot));
+        assertTrue(output().contains("[1] file.zip"));
+
+        buffer.reset();
+        clock.set(300_000_000L);
+        renderer.render(List.of(snapshot));
+        assertEquals("", output());
+
+        clock.set(1_200_000_000L);
+        renderer.render(List.of(snapshot));
+        assertTrue(output().contains("[1] file.zip"));
+    }
+
+    /**
+     * Проверка: renderNow в tty-режиме сразу рисует таблицу с ANSI.
+     */
+    @DisplayName("renderNow работает в tty-режиме")
+    @Test
+    void renderNowWorksInTtyMode() {
+        ProgressRenderer renderer = new ProgressRenderer(out, true, clock::get);
+
+        renderer.renderNow(List.of(
+            snapshot(2, "photo.jpg", TaskStatus.RUNNING, 45, 100, 2, 4, null)
+        ));
+
+        String text = output();
+        assertTrue(text.contains("\033[H\033[2J"));
+        assertTrue(text.contains("#2"));
+        assertTrue(text.contains("photo.jpg"));
+        assertTrue(text.contains("45%"));
+        assertTrue(text.contains("попытка 2/4"));
+    }
+
+    /**
      * Проверка: при неизвестном размере нет процентов, показываются только байты.
      */
     @DisplayName("Неизвестный размер выводится без процентов")
