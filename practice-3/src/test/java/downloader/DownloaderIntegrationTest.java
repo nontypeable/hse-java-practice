@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -281,6 +282,39 @@ class DownloaderIntegrationTest {
         assertTrue(report.contains("\"failed\": 0"));
         assertTrue(report.contains("\"status\": \"CANCELLED\""));
         assertTrue(report.contains(server.url("/slow?ms=1500")));
+    }
+
+    /**
+     * Проверка: --timeout обрывает медленное тело ответа и попадает в отчёт как FAILED.
+     */
+    @DisplayName("Таймаут CLI обрывает медленное тело и попадает в отчёт")
+    @Test
+    @Timeout(15)
+    void timesOutSlowBodyByCliTimeout() throws Exception {
+        Path urlsFile = writeUrls(List.of(server.url("/slow?ms=3000")));
+        long start = System.nanoTime();
+
+        RunResult result = runMain("",
+            "--input", urlsFile.toString(),
+            "--output-dir", outputDir.toString(),
+            "--plain",
+            "--timeout", "1",
+            "--retries", "0",
+            "--report", reportFile.toString());
+
+        long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
+        assertEquals(1, result.code());
+        assertTrue(elapsedMillis < 2800);
+        assertFalse(Files.exists(outputDir.resolve("slow")));
+        assertNoPartFiles(outputDir);
+
+        assertTrue(Files.exists(reportFile));
+        String report = Files.readString(reportFile, StandardCharsets.UTF_8);
+        assertTrue(report.contains("\"failed\": 1"));
+        assertTrue(report.contains("\"success\": 0"));
+        assertTrue(report.contains("\"status\": \"FAILED\""));
+        assertTrue(report.contains("\"httpStatus\": null"));
+        assertTrue(report.toLowerCase(Locale.ROOT).contains("таймаут"));
     }
 
     private Path writeUrls(List<String> urls) throws IOException {

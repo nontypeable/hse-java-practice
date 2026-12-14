@@ -15,6 +15,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -207,6 +208,46 @@ class HttpTransferTest {
         assertEquals(Outcome.TRANSIENT_ERROR, result.outcome());
         assertEquals(null, result.httpStatus());
         assertFalse(Files.exists(target));
+        assertFalse(Files.exists(FileNaming.partPath(target)));
+    }
+
+    /**
+     * Проверка: таймаут ограничивает чтение медленного тела, а не только ожидание заголовков.
+     */
+    @DisplayName("Таймаут прерывает медленное чтение тела ответа")
+    @Test
+    void timesOutOnSlowBody() throws Exception {
+        Path target = tempDir.resolve("slow-body.bin");
+        HttpTransfer fastTimeout = new HttpTransfer(1);
+        long start = System.nanoTime();
+
+        TransferResult result = fastTimeout.transfer(
+            new TaskSpec(1, server.url("/slow?ms=3000"), target), new CancelToken(), (a, b) -> { });
+
+        long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
+        assertEquals(Outcome.TRANSIENT_ERROR, result.outcome());
+        assertEquals(null, result.httpStatus());
+        assertTrue(result.error() != null && result.error().toLowerCase(Locale.ROOT).contains("таймаут"));
+        assertTrue(elapsedMillis < 2500);
+        assertFalse(Files.exists(target));
+        assertFalse(Files.exists(FileNaming.partPath(target)));
+    }
+
+    /**
+     * Проверка: обычная загрузка успевает завершиться при таймауте в пару секунд.
+     */
+    @DisplayName("Обычная загрузка проходит с таймаутом две секунды")
+    @Test
+    void downloadsOkWithShortTimeout() throws Exception {
+        Path target = tempDir.resolve("ok-short.txt");
+        HttpTransfer shortTimeout = new HttpTransfer(2);
+
+        TransferResult result = shortTimeout.transfer(
+            new TaskSpec(1, server.url("/ok"), target), new CancelToken(), (a, b) -> { });
+
+        assertEquals(Outcome.SUCCESS, result.outcome());
+        assertEquals(200, result.httpStatus());
+        assertEquals(TestHttpServer.OK_BODY, Files.readString(target, StandardCharsets.UTF_8));
         assertFalse(Files.exists(FileNaming.partPath(target)));
     }
 

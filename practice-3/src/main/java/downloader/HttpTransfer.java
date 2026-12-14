@@ -19,13 +19,20 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Скачивание файла по HTTP с помощью {@link HttpClient}.
  *
  * <p>Алгоритм: файл качается во временный {@code <имя>.part}, чтобы при обрыве или отмене не
  * оставлять битый целевой файл. Поток ответа регистрируется в {@link CancelToken}, поэтому
- * отмена закрывает соединение и прерывает чтение. После успешного чтения временный файл
+ * отмена закрывает соединение и прерывает чтение. Таймаут попытки действует на всё скачивание:
+ * на чтение тела ставится watchdog в общем daemon-планировщике, который по дедлайну закрывает
+ * поток ответа и помечает попытку как просроченную. После успешного чтения временный файл
  * атомарно переименовывается в целевой; при любой ошибке или отмене {@code .part} удаляется.
  * Ответы 408, 425, 429, 500, 502, 503 и 504 считаются временными, остальные не-2xx —
  * постоянными. Заголовок {@code Retry-After} разбирается как число секунд или HTTP-дата.
@@ -34,6 +41,12 @@ public final class HttpTransfer implements Transfer {
 
     private static final int BUFFER_SIZE = 16 * 1024;
     private static final Set<Integer> TRANSIENT_STATUSES = Set.of(408, 425, 429, 500, 502, 503, 504);
+    private static final String TIMEOUT_MESSAGE = "Превышен таймаут чтения ответа";
+    private static final ScheduledExecutorService TIMEOUT_SCHEDULER = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "http-timeout");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private final HttpClient client;
     private final Duration timeout;
@@ -84,6 +97,7 @@ public final class HttpTransfer implements Transfer {
         } catch (IOException e) {
             return TransferResult.permanentError(null, "Не удалось подготовить файл: " + describe(e));
         }
+        long deadlineNanos = System.nanoTime() + timeout.toNanos();
 
         HttpResponse<InputStream> response;
         try {
@@ -108,7 +122,7 @@ public final class HttpTransfer implements Transfer {
             deletePartQuietly(part);
             return statusResult(status, response.headers().firstValue("Retry-After").orElse(null));
         }
-        return receiveBody(response, part, target, token, listener, status);
+        return receiveBody(response, part, target, token, listener, status, deadlineNanos);
     }
 
     private void preparePaths(Path target, Path part) throws IOException {
@@ -126,13 +140,32 @@ public final class HttpTransfer implements Transfer {
         return TransferResult.permanentError(status, "HTTP " + status);
     }
 
+    /**
+     * Принимает тело ответа: ставит watchdog на остаток таймаута, пишет данные во временный
+     * файл и при успехе переносит его на место целевого.
+     */
     private TransferResult receiveBody(HttpResponse<InputStream> response, Path part, Path target,
-                                       CancelToken token, ProgressListener listener, int status) {
+                                       CancelToken token, ProgressListener listener, int status,
+                                       long deadlineNanos) {
         long total = response.headers().firstValueAsLong("Content-Length").orElse(-1L);
         listener.onProgress(0, total);
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        ScheduledFuture<?> watchdog = null;
         try (InputStream in = response.body()) {
+            long remaining = deadlineNanos - System.nanoTime();
+            if (remaining <= 0) {
+                deletePartQuietly(part);
+                if (token.isCancelled()) {
+                    return TransferResult.cancelled();
+                }
+                return timeoutResult();
+            }
             token.register(in);
             try {
+                watchdog = TIMEOUT_SCHEDULER.schedule(() -> {
+                    timedOut.set(true);
+                    closeQuietly(in);
+                }, remaining, TimeUnit.NANOSECONDS);
                 OutputStream opened;
                 try {
                     opened = Files.newOutputStream(part,
@@ -143,7 +176,7 @@ public final class HttpTransfer implements Transfer {
                 }
                 TransferResult copyResult;
                 try (OutputStream out = opened) {
-                    copyResult = copyBody(in, out, token, listener, total);
+                    copyResult = copyBody(in, out, token, timedOut, deadlineNanos, listener, total);
                 } catch (IOException e) {
                     deletePartQuietly(part);
                     return TransferResult.permanentError(null, "Ошибка записи файла: " + describe(e));
@@ -153,6 +186,9 @@ public final class HttpTransfer implements Transfer {
                     return copyResult;
                 }
             } finally {
+                if (watchdog != null) {
+                    watchdog.cancel(false);
+                }
                 token.unregister(in);
             }
         } catch (IOException e) {
@@ -160,26 +196,37 @@ public final class HttpTransfer implements Transfer {
             if (token.isCancelled()) {
                 return TransferResult.cancelled();
             }
+            if (timedOut.get()) {
+                return timeoutResult();
+            }
             return TransferResult.transientError(null, describe(e), null);
         }
         if (token.isCancelled()) {
             deletePartQuietly(part);
             return TransferResult.cancelled();
         }
+        if (timedOut.get()) {
+            deletePartQuietly(part);
+            return timeoutResult();
+        }
         return finishMove(part, target, status);
     }
 
     /**
      * Переливает тело ответа в файл. Возвращает {@code null}, если чтение дошло до конца,
-     * или готовый результат отмены/ошибки.
+     * или готовый результат отмены/ошибки/таймаута.
      */
     private TransferResult copyBody(InputStream in, OutputStream out, CancelToken token,
+                                    AtomicBoolean timedOut, long deadlineNanos,
                                     ProgressListener listener, long total) {
         byte[] buffer = new byte[BUFFER_SIZE];
         long downloaded = 0;
         while (true) {
             if (token.isCancelled()) {
                 return TransferResult.cancelled();
+            }
+            if (isTimedOut(timedOut, deadlineNanos)) {
+                return timeoutResult();
             }
             int read;
             try {
@@ -188,13 +235,19 @@ public final class HttpTransfer implements Transfer {
                 if (token.isCancelled()) {
                     return TransferResult.cancelled();
                 }
+                if (isTimedOut(timedOut, deadlineNanos)) {
+                    return timeoutResult();
+                }
                 return TransferResult.transientError(null, describe(e), null);
-            }
-            if (read < 0) {
-                return null;
             }
             if (token.isCancelled()) {
                 return TransferResult.cancelled();
+            }
+            if (read < 0) {
+                return isTimedOut(timedOut, deadlineNanos) ? timeoutResult() : null;
+            }
+            if (isTimedOut(timedOut, deadlineNanos)) {
+                return timeoutResult();
             }
             try {
                 out.write(buffer, 0, read);
@@ -204,6 +257,14 @@ public final class HttpTransfer implements Transfer {
             downloaded += read;
             listener.onProgress(downloaded, total);
         }
+    }
+
+    private static boolean isTimedOut(AtomicBoolean timedOut, long deadlineNanos) {
+        return timedOut.get() || System.nanoTime() >= deadlineNanos;
+    }
+
+    private static TransferResult timeoutResult() {
+        return TransferResult.transientError(null, TIMEOUT_MESSAGE, null);
     }
 
     private TransferResult finishMove(Path part, Path target, int status) {
@@ -264,6 +325,16 @@ public final class HttpTransfer implements Transfer {
 
     private static String describe(Throwable error) {
         String message = error.getMessage();
-        return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;
+        if (message != null && !message.isBlank()) {
+            return message;
+        }
+        Throwable cause = error.getCause();
+        if (cause != null && cause != error) {
+            String causeMessage = cause.getMessage();
+            if (causeMessage != null && !causeMessage.isBlank()) {
+                return causeMessage;
+            }
+        }
+        return error.getClass().getSimpleName();
     }
 }
