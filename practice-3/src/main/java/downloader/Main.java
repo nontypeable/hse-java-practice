@@ -180,7 +180,7 @@ public final class Main {
                 return false;
             }
             case STATUS -> {
-                renderer.render(manager.snapshot());
+                renderer.renderNow(manager.snapshot());
                 out.flush();
                 return false;
             }
